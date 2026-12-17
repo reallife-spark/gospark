@@ -1,0 +1,102 @@
+# Reference compute-plane serving stack: vLLM + Open WebUI.
+#
+# DEPRECATED FOR THE DGX SPARK NODE — superseded by the sparknet fabric's node
+# image. This file stands up *engine + WebUI only* and expects you to run the Go
+# gateway yourself on the host. The fabric now ships one image that does the
+# whole node — vLLM, the goSpark control/service plane, the Python compute plane,
+# the NATS bus and the fabric precontext chat template — driven by
+# `spark.docker` + `spark.compose.yml` and `sparknet-node-setup.sh`. Use that for
+# a Spark; keep this file for the bare Python/CUDA serving stack it has always
+# been (§3.2 departmental serving, §3.12 Open WebUI), or as the minimal reference
+# when the full node image is more than you want.
+#
+# goSpark's Go gateway fronts the vLLM engine here (gateway.upstream in the node
+# config). Nothing in this file is linked into the Go binaries; it is the Python/
+# CUDA side of §3.2 (departmental vLLM serving) and §3.12 (Open WebUI), reached
+# only over HTTP.
+#
+#   docker compose -f docker-compose.vllm.yml up -d vllm
+#   # ...then run the gateway on the host, pointed at the engine:
+#   GOSPARK_GATEWAY_UPSTREAM=http://127.0.0.1:8000 \
+#   GOSPARK_GATEWAY_MODEL=Qwen/Qwen2.5-32B-Instruct bin/sparknet-control -config ...
+#   docker compose -f docker-compose.vllm.yml --profile webui up -d
+#
+# Requires the NVIDIA container toolkit. Adjust --model / HF token as needed.
+#
+# Target hardware is a DGX Spark (GB10, Blackwell SM121, 128 GB unified LPDDR5x,
+# ARM64 host). That needs a vLLM build with CUDA 12.8+/SM121 support; pin the
+# image tag rather than tracking :latest if reproducibility matters. The engine
+# flags below are the DGX-Spark reference defaults and every one is overridable.
+
+services:
+  vllm:
+    image: vllm/vllm-openai:latest
+    container_name: sparknet-vllm
+    command:
+      - --model
+      - ${VLLM_MODEL:-Qwen/Qwen2.5-32B-Instruct}
+      - --served-model-name
+      - ${VLLM_MODEL:-Qwen/Qwen2.5-32B-Instruct}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      # Expose the KV-cache/prefix metrics a RadixAttention router can consume.
+      - --enable-prefix-caching
+      # DGX Spark (GB10 / SM121) tuning. Unified LPDDR5x is shared with the host,
+      # so memory utilisation stays below 1.0; 128K context and a 16-token KV
+      # block suit the Blackwell memory system; fp8 is the default quantisation.
+      # Change VLLM_QUANTIZATION per checkpoint (set it to a supported scheme for
+      # the model, e.g. bfloat16, if fp8 is not appropriate).
+      - --gpu-memory-utilization
+      - ${VLLM_GPU_MEM_UTIL:-0.90}
+      - --max-model-len
+      - ${VLLM_MAX_MODEL_LEN:-131072}
+      - --block-size
+      - ${VLLM_BLOCK_SIZE:-16}
+      - --quantization
+      - ${VLLM_QUANTIZATION:-fp8}
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      - HUGGING_FACE_HUB_TOKEN=${HF_TOKEN:-}
+    volumes:
+      - ${HF_CACHE:-~/.cache/huggingface}:/root/.cache/huggingface
+    # vLLM needs a large shared memory segment for its worker processes.
+    ipc: host
+    shm_size: "16gb"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/v1/models"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 120s
+    restart: unless-stopped
+
+  # Optional: the employee-facing workstation. It talks to the Go gateway
+  # (host), not directly to vLLM, so routing/auth/attribution stay in goSpark.
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    container_name: sparknet-webui
+    profiles: ["webui"]
+    ports:
+      - "127.0.0.1:3000:8080"
+    environment:
+      # The Go gateway on the host. On Linux the host is reachable at this name.
+      - OPENAI_API_BASE_URL=http://host.docker.internal:8080/v1
+      - OPENAI_API_KEY=${WEBUI_API_KEY:-sparknet}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - open-webui:/app/backend/data
+    restart: unless-stopped
+
+volumes:
+  open-webui:
